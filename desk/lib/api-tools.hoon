@@ -577,10 +577,44 @@
     (~(put by props) body-name body-json)
   =?  reqs  &(?=(^ body-prop) (request-body-required spec op))
     (snoc reqs s+'body')
+  =/  defs=(map @t json)  (input-schema-definitions spec [%o props])
   %-  pairs:enjs:format
-  :~  ['type' s+'object']
+  :*  ['type' s+'object']
       ['properties' [%o props]]
       ['required' a+reqs]
+      ?~  defs  ~
+      ~[['components' (frond:enjs:format 'schemas' [%o defs])]]
+  ==
+::
+::  The inputSchema is a standalone document. Keep local JSON pointers
+::  resolvable there, copying each reachable component once even for cycles.
+++  input-schema-definitions
+  |=  [spec=json root=json]
+  ^-  (map @t json)
+  =/  pending=(list json)  ~[root]
+  =/  defs=(map @t json)  ~
+  |-
+  ?~  pending  defs
+  =/  node=json  i.pending
+  =/  rest=(list json)  t.pending
+  ?~  node  $(pending rest)
+  ?+  -.node  $(pending rest)
+    %a  $(pending (weld p.node rest))
+    %o
+      =.  rest  (weld (turn ~(tap by p.node) tail) rest)
+      =/  ref=@t  (get-json-string:jut node '$ref')
+      ?:  =('' ref)  $(pending rest)
+      =/  chars=tape  (trip ref)
+      ?.  ?=([@ @ *] chars)  $(pending rest)
+      ?.  &(=('#' i.chars) =('/' i.t.chars))  $(pending rest)
+      =/  parts=(list @t)  (split-json-pointer:jut t.t.chars)
+      ?.  ?=([%components %schemas @ *] parts)  $(pending rest)
+      =/  name=@t  i.t.t.parts
+      ?:  (~(has by defs) name)  $(pending rest)
+      =/  value=(unit json)
+        (json-pointer-walk:jut spec ~['components' 'schemas' name])
+      ?~  value  $(pending rest)
+      $(defs (~(put by defs) name u.value), pending [u.value rest])
   ==
 ::
 ++  resolve-openapi-ref
