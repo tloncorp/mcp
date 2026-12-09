@@ -50,6 +50,39 @@
     ~
   ~[leaf+"OpenAPI operation IDs name the generated tools"]
 ::
+++  test-openapi-input-schema-references
+  ^-  tang
+  =/  spec=json
+    %-  need
+    %-  de:json:html
+    '''
+    {"components":{"schemas":{
+      "Action":{"oneOf":[{"$ref":"#/components/schemas/Edit"}]},
+      "Edit":{"properties":{"next":{"$ref":"#/components/schemas/Action"}}},
+      "Unused":{"type":"string"}
+    }}}
+    '''
+  =/  op=json
+    %-  need
+    %-  de:json:html
+    '''
+    {"requestBody":{"content":{"application/json":{"schema":{
+      "type":"array","items":{"$ref":"#/components/schemas/Action"}
+    }}}}}
+    '''
+  =/  input=json  (operation-input-schema:api-tools spec '/actions' ~ op)
+  =/  items=json  (need (json-pointer-get:jut input '#/properties/body/items'))
+  =/  ref=@t  (get-json-string:jut items '$ref')
+  =/  action=(unit json)  (json-pointer-get:jut input ref)
+  =/  edit=@t  '#/components/schemas/Edit'
+  ?:  ?&  ?=(^ action)
+          =(action (json-pointer-get:jut spec '#/components/schemas/Action'))
+          =((json-pointer-get:jut input edit) (json-pointer-get:jut spec edit))
+          =(~ (json-pointer-get:jut input '#/components/schemas/Unused'))
+      ==
+    ~
+  ~[leaf+"Tool input schemas include every reachable component, including cycles"]
+::
 ++  test-openapi-base-url-without-servers
   ^-  tang
   =/  specs=(list @t)
