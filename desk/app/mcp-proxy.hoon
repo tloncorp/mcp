@@ -150,6 +150,7 @@
       %=  saved
         servers  (~(del by servers.saved) sid)
         server-order  (skip server-order.saved |=(s=server-id:mcp-proxy =(s sid)))
+        tool-filters  (~(del by tool-filters.saved) sid)
       ==
     ::
     ++  decode-state

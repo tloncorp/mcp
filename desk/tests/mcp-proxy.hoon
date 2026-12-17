@@ -41,6 +41,7 @@
   =.  servers.saved  (~(put by servers.saved) %zod native)
   =.  servers.saved  (~(put by servers.saved) %urbit-mcp native)
   =.  server-order.saved  ~[%zod %two %urbit-mcp %one]
+  =.  tool-filters.saved  (~(put by tool-filters.saved) %zod [%allow (sy ~['native-only'])])
   =/  [cards=(list card:agent:gall) app=agent:gall]
     (~(on-load proxy env) !>(saved))
   =/  primes
@@ -62,7 +63,8 @@
     :*  %5
         (my ~[[%zod remote] [%native local] [%urbit-mcp local(headers ~)]])
         ~[%zod %native %urbit-mcp]
-        ~  `'key'  ~  %.y
+        (my ~[[%zod %allow (sy ~['ping'])]])
+        `'key'  ~  %.y
     ==
   ?:  =(saved (snapshot +:(~(on-load proxy env) !>(saved))))  ~
   ~[leaf+"Configured upstreams can share the ship's ID, name or URL"]
