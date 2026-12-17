@@ -8,11 +8,10 @@ The `%mcp` desk ships as a single integrated control plane with three pieces:
 
 1. **Native MCP server** at `/mcp` — runs Hoon-defined tools, prompts and
    resources directly on your ship.
-2. **MCP proxy** at `/apps/mcp/mcp` — aggregates the native server plus any
-   number of remote MCP / OpenAPI / Google Discovery upstreams behind a single
-   endpoint, with per-server tool filtering and OAuth 2.0 + PKCE token
-   management. OpenAPI and Discovery spec docs are dynamically converted
-   to MCP tool calls.
+2. **MCP proxy** at `/apps/mcp/mcp` — aggregates the MCP, OpenAPI and Google
+   Discovery upstreams you configure. The proxy starts with no upstreams.
+   It supports per-server tool filtering and OAuth 2.0 + PKCE token management
+   and converts OpenAPI and Discovery specs into MCP tools.
 3. **Operator console** at `/apps/mcp/` — a web UI for configuring upstreams,
    OAuth providers, the API key, and inspecting tools.
 
@@ -78,11 +77,9 @@ The console has three tabs:
 - **Endpoint** — the proxy aggregate URL and your `X-Api-Key`. Buttons to
   generate a random key, set a custom one, copy, or clear it. The page also
   shows a `claude mcp add` snippet pre-filled with your ship name and key.
-- **Upstreams** — configured remote servers. The native server is registered
-  automatically and tagged `BUILT-IN`. Add your own MCP servers, OpenAPI REST
-  APIs, or Google Discovery documents. Each upstream can be linked to an OAuth
-  provider for automatic token injection, and you can allow- or block-list
-  individual tools.
+- **Upstreams** — add MCP servers, OpenAPI REST APIs, or Google Discovery
+  documents. You can link each upstream to an OAuth provider for automatic
+  token injection and allow or block individual tools.
 - **OAuth** — manage OAuth 2.0 + PKCE providers. Connect / disconnect grants,
   edit endpoints, store client secrets (the secret is never returned to
   the browser; leaving the field blank in an edit preserves the saved value).
@@ -148,7 +145,14 @@ can be read for the provider, and `405` for methods other than `GET`.
 
 ### Tools
 
-Just ask! You can see the default tools [here](./desk/fil/mcp/tools).
+The ship's [native tools](./desk/fil/mcp/tools) are available directly at
+`/mcp`. The proxy removes the automatically generated native upstream when
+it loads saved settings.
+
+To expose these tools through the proxy, add an MCP upstream with a distinct
+ID such as `native`. Set its URL to `http://localhost:PORT/mcp` using the
+ship's HTTP port and add the ship's `X-Api-Key` header. Update that header
+if you change the key.
 
 You can ask your LLM to add new Tools. Give it a description (and ideally, examples) and it will do its best, or provide a Hoon thread for it to adapt to run in `%mcp-server`. Threads in `%mcp-server` must be of signature `$-((map @t argument:tool:mcp) shed:khan)`.
 
