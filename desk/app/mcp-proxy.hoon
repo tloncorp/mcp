@@ -13,6 +13,7 @@
 /+  default-agent, dbug, server
 |%
 +$  card  card:agent:gall
++$  retry  [pid=@tas phase=?(%sent %waiting %retried) request=request:http]
 ::
 --
 ::
@@ -28,13 +29,12 @@
 ::  effect of upstream priming, used by code-mode meta tools to search
 ::  without round-tripping back to upstreams.
 =|  proxy-tools-cache=(map server-id:mcp-proxy (list json))
-::  401 retry plumbing. when an iris call to an upstream returns 401
-::  AND the call carried an oauth bearer, stash the wire's iris request
-::  here and trigger %force-refresh on %oauth. when the new grant fact
-::  arrives, replay the request once with the rotated bearer. wires in
-::  retried-wires are not retried a second time.
-=|  retry-context=(map @t [pid=@tas request=request:http])
-=|  retried-wires=(set @t)
+::  Send once. Only a 401 moves an operation into the refresh queue.
+::  Keep the provider attached until completion so switching accounts
+::  can also retire requests that have not received their first response.
+=|  retry-context=(map @t retry)
+::  Ignore late MCP session and tool-list responses from a prior account.
+=|  resets=(map server-id:mcp-proxy @da)
 ::  MCP Streamable HTTP session ids per upstream proxy server.
 ::  Servers like PostHog assign a session id in the initialize
 ::  response and reject every subsequent call without an
@@ -801,7 +801,7 @@
         =.  pending  (~(put by pending) wire-id eyre-id)
         =.  wrap-set  (~(put by wrap-set) wire-id client-rpc-id)
         =?  retry-context  ?=(^ oauth-provider.u.srv)
-          (~(put by retry-context) wire-id [u.oauth-provider.u.srv request])
+          (~(put by retry-context) wire-id [u.oauth-provider.u.srv %sent request])
         :_  this
         :~  [%pass /iris/proxy/[wire-id] %arvo %i %request request *outbound-config:iris]
         ==
@@ -838,7 +838,7 @@
         =/  proxy-req=request:http
           [%'POST' url.u.srv mcp-headers `(as-octs:mimes:html new-body)]
         =?  retry-context  ?=(^ oauth-provider.u.srv)
-          (~(put by retry-context) wire-id [u.oauth-provider.u.srv proxy-req])
+          (~(put by retry-context) wire-id [u.oauth-provider.u.srv %sent proxy-req])
         :_  this
         :~  [%pass /iris/proxy/[wire-id] %arvo %i %request proxy-req *outbound-config:iris]
         ==
@@ -1310,9 +1310,11 @@
       ?>  ?=([%retry-timeout @ ~] wire)
       =/  wire-id=@t  i.t.wire
       ?.  ?=([%behn %wake *] sign)  `this
-      =/  ctx=(unit [pid=@tas request=request:http])
+      =/  ctx=(unit retry)
         (~(get by retry-context) wire-id)
       ?~  ctx  `this
+      ?.  =(%waiting phase.u.ctx)  `this
+      =.  wire-server  (~(del by wire-server) wire-id)
       =/  eid=(unit @ta)  (~(get by pending) wire-id)
       ?~  eid
         =.  retry-context  (~(del by retry-context) wire-id)
@@ -1358,6 +1360,14 @@
       ?~  c  `this
       :_  this  ~[u.c]
     ::
+    ++  current-prime
+      |=  [sid=server-id:mcp-proxy suffix=path]
+      ^-  ?
+      ?~  reset=(~(get by resets) sid)  &
+      ?.  ?=([@ ~] suffix)  |
+      ?~  stamp=(slaw %da i.suffix)  |
+      (gte u.stamp u.reset)
+    ::
     ++  initialize-response
       ^-  (quip card _this)
       ?>  ?=([%iris %init @ *] wire)
@@ -1368,6 +1378,7 @@
       ::  trailing nonce (re-primes add one to dodge duct collisions).
       ::
       =/  sid=server-id:mcp-proxy  i.t.t.wire
+      ?.  (current-prime sid t.t.t.wire)  `this
       =/  srv=(unit mcp-server:mcp-proxy)  (~(get by servers) sid)
       ?~  srv  `this
       ?.  ?=([%iris %http-response *] sign)
@@ -1390,7 +1401,7 @@
       =/  oauth-hdr=(unit [key=@t value=@t])
         (get-oauth-header oauth-provider.u.srv our.bowl now.bowl)
       =/  cookie=(unit @t)  (~(get by cookies) sid)
-      =/  nonce=@ta  (scot %uv eny.bowl)
+      =/  nonce=@ta  (scot %da now.bowl)
       =/  initialized-card=card:agent:gall
         %+  build-mcp-iris-card  /iris/initialized/[sid]/[nonce]
         :*  url.u.srv  headers.u.srv  cookie  session  oauth-hdr
@@ -1414,6 +1425,7 @@
       ::  next prime repopulates it.
       ::
       =/  sid=server-id:mcp-proxy  i.t.t.wire
+      ?.  (current-prime sid t.t.t.wire)  `this
       ?.  ?=([%iris %http-response *] sign)
         ~&  >>>  [%mcp-proxy %prime-failed sid %bad-sign]
         `this
@@ -1576,21 +1588,22 @@
       ::  retry-eligible wire we defer the response and trigger
       ::  %force-refresh on %oauth.
       ::
-      =/  retry-ctx=(unit [pid=@tas request=request:http])
+      =/  retry-ctx=(unit retry)
         (~(get by retry-context) wire-id)
-      =/  is-retry=?  (~(has in retried-wires) wire-id)
+      ?:  ?=([%iris %http-response %progress *] sign)  `this
       =/  status=@ud
         ?.  ?=([%iris %http-response *] sign)  0
         ?.  ?=(%finished -.client-response.sign)  0
         status-code.response-header.client-response.sign
       ?:  ?&  =(401 status)
               ?=(^ retry-ctx)
-              !is-retry
+              =(%sent phase.u.retry-ctx)
           ==
         ::  defer: don't send terminal cards. fire force-refresh +
         ::  giveup timer; the on-agent grants handler will replay or
         ::  fail this stash when the refresh resolves.
         ::
+        =.  retry-context  (~(put by retry-context) wire-id u.retry-ctx(phase %waiting))
         ~&  >  [%mcp-proxy %defer-401 wire-id pid.u.retry-ctx]
         :_  this
         :~  [%pass /oauth-refresh/[pid.u.retry-ctx] %agent [our.bowl %oauth] %poke %oauth-action !>(`action:oauth`[%force-refresh pid.u.retry-ctx])]
@@ -1599,7 +1612,6 @@
       ::  not deferring. clean up retry tracking and fall through.
       ::
       =.  retry-context  (~(del by retry-context) wire-id)
-      =.  retried-wires  (~(del in retried-wires) wire-id)
       =.  pending  (~(del by pending) wire-id)
       =/  proxy-sid=(unit server-id:mcp-proxy)  (~(get by wire-server) wire-id)
       =.  wire-server  (~(del by wire-server) wire-id)
@@ -1703,9 +1715,8 @@
   ::
   ++  on-leave  on-leave:def
   ::
-  ::  on-agent: respond to %oauth-update facts on /oauth/grants. when a
-  ::  grant is added or refreshed, drain retry-context for that provider
-  ::  by reissuing each stashed iris request with the rotated bearer.
+  ::  A login or disconnect is an account boundary. A refresh may
+  ::  resume operations already waiting on a 401 for the same grant.
   ::
   ++  on-agent
     |=  [=wire =sign:agent:gall]
@@ -1728,108 +1739,92 @@
             %fact
           ?.  =(%oauth-update p.cage.sign)  `this
           =/  upd  !<(update:oauth q.cage.sign)
-          ?+  -.upd  `this
-            %grant-added  (drain-retries-for provider-id.upd)
-            %grant-refreshed  (drain-retries-for provider-id.upd)
-            %token-expired  (fail-retries-for provider-id.upd)
+          ?-  -.upd
+            %grant-added      (reset-account provider-id.upd &)
+            %grant-removed    (reset-account provider-id.upd |)
+            %grant-refreshed  (drain-retries-for provider-id.upd grant.upd)
+            %token-expired    (fail-retries-for provider-id.upd |)
           ==
         ==
       ==
     ::
-    ::  drain-retries-for: replay every stashed iris request whose pid
-    ::  matches. Mints a fresh wire-id per retry, swaps the
-    ::  authorization header for the new bearer, marks the new wire as
-    ::  a retry so a second 401 finishes rather than loops.
+    ++  reset-account
+      |=  [pid=@tas connected=?]
+      ^-  (quip card _this)
+      =/  todo  ~(tap by servers)
+      =|  cards=(list card)
+      |-  ^-  (quip card _this)
+      ?~  todo
+        =/  failed  (fail-retries-for pid &)
+        [(weld -.failed cards) +.failed]
+      =/  sid  p.i.todo
+      ?.  =(`pid oauth-provider.q.i.todo)  $(todo t.todo)
+      ::  A provider's MCP session may itself be account-bound.
+      =.  resets  (~(put by resets) sid now.bowl)
+      =.  cookies  (~(del by cookies) sid)
+      =.  mcp-sessions  (~(del by mcp-sessions) sid)
+      =.  proxy-tools-cache  (~(del by proxy-tools-cache) sid)
+      =?  cards  &(connected =(%proxy mode.q.i.todo))
+        :_(cards [%pass /prime-oauth/[sid] %arvo %b %wait (add now.bowl ~s1)])
+      $(todo t.todo)
     ::
     ++  drain-retries-for
-      |=  pid=@tas
+      |=  [pid=@tas gra=grant:oauth]
       ^-  (quip card _this)
-      =/  matches=(list [@t [pid=@tas request=request:http]])
+      =/  todo
         %+  skim  ~(tap by retry-context)
-        |=  [* ctx=[pid=@tas request=request:http]]
-        =(pid pid.ctx)
-      ?:  =(~ matches)  `this
-      =/  fresh-hdr=(unit [key=@t value=@t])
-        (get-oauth-header `pid our.bowl now.bowl)
-      ?~  fresh-hdr
-        (fail-retries-for pid)
-      ::  thread (cards, retry-context, retried-wires, pending,
-      ::  wrap-set, entropy) through each match. roll's accumulator is
-      ::  the only thing that propagates between iterations, so bundle.
-      ::
-      =/  init=[cards=(list card) ctx=_retry-context retried=_retried-wires pend=_pending wrap=_wrap-set seed=@uv]
-        [~ retry-context retried-wires pending wrap-set `@uv`eny.bowl]
-      =/  acc=_init
-        %+  roll  matches
-        |=  $:  [old-wid=@t pair=[pid=@tas request=request:http]]
-                a=_init
-            ==
-        ^-  _init
-        =/  new-wid=@t  (scot %uv (mix seed.a (shax (cat 3 (jam old-wid) seed.a))))
-        =/  new-headers=(list [key=@t value=@t])
-          %+  snoc
-            %+  skip  header-list.request.pair
-            |=  [k=@t *]
-            =((cass (trip k)) "authorization")
-          u.fresh-hdr
-        =/  new-req=request:http
-          [method.request.pair url.request.pair new-headers body.request.pair]
-        =/  eid=(unit @ta)  (~(get by pend.a) old-wid)
-        ?~  eid  a
-        =/  client-id=(unit json)  (~(get by wrap.a) old-wid)
-        =/  pend2=_pending  (~(del by (~(put by pend.a) new-wid u.eid)) old-wid)
-        =/  wrap2=_wrap-set
-          ?~  client-id  wrap.a
-          (~(del by (~(put by wrap.a) new-wid u.client-id)) old-wid)
-        =/  ctx2=_retry-context  (~(del by ctx.a) old-wid)
-        =/  retried2=_retried-wires  (~(put in retried.a) new-wid)
-        :*  %+  snoc
-              cards.a
-            [%pass /iris/proxy/[new-wid] %arvo %i %request new-req *outbound-config:iris]
-            ctx2  retried2  pend2  wrap2  +(seed.a)
-        ==
-      =.  retry-context  ctx.acc
-      =.  retried-wires  retried.acc
-      =.  pending  pend.acc
-      =.  wrap-set  wrap.acc
-      [cards.acc this]
-    ::
-    ::  fail-retries-for: drop stashed retries for pid and finish each
-    ::  pending response with a 401 telling the LLM the auth is bad.
+        |=  [@t ctx=retry]
+        &(=(pid pid.ctx) =(%waiting phase.ctx))
+      ?:  =(~ todo)  `this
+      ::  A newer grant may already be installed when this fact arrives.
+      =/  fresh-hdr  (get-oauth-header `pid our.bowl now.bowl)
+      ?~  fresh-hdr  (fail-retries-for pid |)
+      ?.  =(value.u.fresh-hdr (cat 3 'Bearer ' access-token.gra))
+        (fail-retries-for pid |)
+      =|  cards=(list card)
+      |-  ^-  (quip card _this)
+      ?~  todo  [cards this]
+      =/  old  p.i.todo
+      =/  ctx  q.i.todo
+      =.  retry-context  (~(del by retry-context) old)
+      ?~  eid=(~(get by pending) old)  $(todo t.todo)
+      =/  wid=@t  (scot %uv (sham [eny.bowl old]))
+      =/  headers=(list [key=@t value=@t])
+        %+  skip  header-list.request.ctx
+        |=  [key=@t *]
+        =((cass (trip key)) "authorization")
+      =.  header-list.request.ctx  (snoc headers u.fresh-hdr)
+      =.  retry-context  (~(put by retry-context) wid ctx(phase %retried))
+      =.  pending  (~(put by (~(del by pending) old)) wid u.eid)
+      =?  wrap-set  (~(has by wrap-set) old)
+        (~(put by (~(del by wrap-set) old)) wid (~(got by wrap-set) old))
+      =?  wire-server  (~(has by wire-server) old)
+        (~(put by (~(del by wire-server) old)) wid (~(got by wire-server) old))
+      =/  send=card  [%pass /iris/proxy/[wid] %arvo %i %request request.ctx *outbound-config:iris]
+      $(todo t.todo, cards [send cards])
     ::
     ++  fail-retries-for
-      |=  pid=@tas
+      |=  [pid=@tas all=?]
       ^-  (quip card _this)
-      =/  matches=(list [@t [pid=@tas request=request:http]])
-        %+  skim  ~(tap by retry-context)
-        |=  [* ctx=[pid=@tas request=request:http]]
-        =(pid pid.ctx)
-      ?:  =(~ matches)  `this
-      =/  init=[cards=(list card) ctx=_retry-context pend=_pending wrap=_wrap-set]
-        [~ retry-context pending wrap-set]
-      =/  acc=_init
-        %+  roll  matches
-        |=  [[wid=@t *] a=_init]
-        ^-  _init
-        =/  eid=(unit @ta)  (~(get by pend.a) wid)
-        ?~  eid  a
-        =/  body=(unit octs)
-          `(as-octs:mimes:html '{"error":"upstream returned 401 and refresh failed"}')
-        =/  =path  /http-response/[u.eid]
-        =/  new-cards=(list card)
-          :~  [%give %fact ~[path] %http-response-header !>(`response-header:http`[401 ~[cors ['content-type' 'application/json']]])]
-              [%give %fact ~[path] %http-response-data !>(body)]
-              [%give %kick ~[path] ~]
-          ==
-        :*  (weld cards.a new-cards)
-            (~(del by ctx.a) wid)
-            (~(del by pend.a) wid)
-            (~(del by wrap.a) wid)
-        ==
-      =.  retry-context  ctx.acc
-      =.  pending  pend.acc
-      =.  wrap-set  wrap.acc
-      [cards.acc this]
+      =/  todo  ~(tap by retry-context)
+      =|  cards=(list card)
+      |-  ^-  (quip card _this)
+      ?~  todo  [cards this]
+      ?.  &(=(pid pid.q.i.todo) |(all =(%waiting phase.q.i.todo)))  $(todo t.todo)
+      =/  wid  p.i.todo
+      =.  retry-context  (~(del by retry-context) wid)
+      =.  wrap-set  (~(del by wrap-set) wid)
+      =.  wire-server  (~(del by wire-server) wid)
+      ?~  eid=(~(get by pending) wid)  $(todo t.todo)
+      =.  pending  (~(del by pending) wid)
+      =/  error=@t
+        ?:  all  '{"error":"OAuth connection changed"}'
+        '{"error":"upstream returned 401 and refresh failed"}'
+      =/  response=(list card)
+        %-  give-http:http-utils
+        :^  u.eid  401  ~[cors ['content-type' 'application/json']]
+        (some (as-octs:mimes:html error))
+      $(todo t.todo, cards (weld cards response))
     --
   ++  on-peek
     |=  =path

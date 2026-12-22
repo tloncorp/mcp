@@ -113,6 +113,31 @@ http_headers = { "X-Api-Key" = "<your-key>" }
 
 ## Usage
 
+### OAuth refresh and account changes
+
+A new authorization emits `%grant-added`, even when the old and new accounts
+have the same scopes. It never inherits the previous account’s refresh token.
+An explicit disconnect, revocation or provider removal emits `%grant-removed`.
+A new subscription also receives a snapshot of existing grants as
+`%grant-added` events.
+
+Scheduled refresh and 401 recovery use the same exchange. Each request gets
+a single-use ID. For a managed provider, the ship sends `refresh_id` to
+`POST /v1/refresh`. The relay passes it to Pioneer as `refreshId`, and Pioneer
+sends `receive-refresh` to `%oauth`. The ID must match the outstanding refresh
+for that provider. Replacement, disconnect, timeout or agent reload retires
+the ID. The HTTP acknowledgement alone never installs a grant.
+
+A matching refresh preserves omitted scopes and refresh tokens and accepts
+rotated tokens. Equivalent scope sets emit `%grant-refreshed`. Changed scopes
+emit `%grant-added` so subscribers can require fresh consent. The proxy retries
+only requests waiting on a 401, once, after a confirmed refresh. An account
+change clears pending calls and account-bound MCP sessions.
+
+For managed providers, update Pioneer and the relay before installing this
+desk. Older senders use `receive-grant`, which always replaces the old grant.
+That can require another sign-in if the provider omitted its refresh token.
+
 ### OAuth tokens for automations
 
 `GET /apps/mcp/api/oauth/token/{provider-id}` returns the complete stored OAuth

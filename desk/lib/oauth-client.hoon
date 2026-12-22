@@ -157,6 +157,7 @@
     =/  v=(unit json)  (~(get by p.jon) 'refresh_token')
     ?~  v  ~
     ?.  ?=(%s -.u.v)  ~
+    ?:  =('' p.u.v)  ~
     `p.u.v
   =/  tt=@t
     =/  v=(unit json)  (~(get by p.jon) 'token_type')
@@ -179,5 +180,34 @@
     ?~  v  ''
     ?.  ?=(%s -.u.v)  ''
     p.u.v
+  ?>  !=('' at)
   [at rt tt exp sc pid]
+::
+::  OAuth scopes are case-sensitive, space-delimited and unordered.
+::  Keep the original spelling for subscribers that key grants by scope.
+::
+++  scope-set
+  |=  scopes=@t
+  ^-  (set @t)
+  =/  rest  (trip scopes)
+  =|  word=tape
+  =|  seen=(set @t)
+  |-
+  ^-  (set @t)
+  ?:  |(?=(~ rest) =(' ' i.rest))
+    =?  seen  ?=(^ word)  (~(put in seen) (crip (flop word)))
+    ?~  rest  seen
+    $(word ~, rest t.rest)
+  $(word [i.rest word], rest t.rest)
+::
+::  Only call after correlating the response with the current grant.
+::
+++  renew
+  |=  [old=grant:oauth next=grant:oauth]
+  ^-  grant:oauth
+  ?>  =(provider-id.old provider-id.next)
+  =?  next  ?=(~ refresh-token.next)  next(refresh-token refresh-token.old)
+  ?:  |(=('' scopes.next) =((scope-set scopes.old) (scope-set scopes.next)))
+    next(scopes scopes.old)
+  next
 --
