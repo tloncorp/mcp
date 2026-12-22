@@ -117,9 +117,17 @@ http_headers = { "X-Api-Key" = "<your-key>" }
 
 A new authorization emits `%grant-added`, even when the old and new accounts
 have the same scopes. It never inherits the previous account’s refresh token.
-An explicit disconnect, revocation or provider removal emits `%grant-removed`.
+A disconnect, revocation or provider removal emits `%grant-removed` if a
+grant existed. Each also cancels that provider's pending local sign-ins,
+including the first one before a grant exists.
 A new subscription also receives a snapshot of existing grants as
 `%grant-added` events.
+
+Starting a new local sign-in supersedes older attempts for the same
+provider. A completed local login or a grant delivered by the relay retires
+any remaining local attempts for that provider. Late callbacks and token
+exchange responses cannot restore or replace the account. A normal token
+refresh leaves an intentional sign-in and other providers' sign-ins alone.
 
 Scheduled refresh and 401 recovery use the same exchange. Each request gets
 a single-use ID. For a managed provider, the ship sends `refresh_id` to

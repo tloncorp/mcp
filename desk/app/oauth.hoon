@@ -125,6 +125,7 @@
         ::
             ?(%remove-provider %disconnect)
           =?  providers  ?=(%remove-provider -.act)  (~(del by providers) id.act)
+          =.  pending  (without-logins id.act)
           =.  refreshing  (~(del by refreshing) id.act)
           =/  had=?  (~(has by grants) id.act)
           =.  grants  (~(del by grants) id.act)
@@ -193,21 +194,7 @@
         =/  cfg=(unit provider-config:oauth)  (~(get by providers) id.act)
         ?~  cfg
           ~|(%oauth-provider-not-found !!)
-        ::  generate PKCE verifier and state
-        ::
-        =/  state-param=@t  (scot %uv `@uv`eny.bowl)
-        =/  verifier=@t  (make-verifier:oauth-client eny.bowl)
-        =/  challenge=@t  (make-challenge:oauth-client verifier)
-        ::  store pending auth
-        ::
-        =/  pend=pending-auth:oauth
-          [state-param verifier id.act]
-        =.  pending  (~(put by pending) state-param pend)
-        ::  build auth URL
-        ::
-        =/  auth=@t
-          %+  build-auth-url:oauth-client  u.cfg
-          [state-param challenge]
+        =^  auth  pending  (begin-login id.act u.cfg)
         ::  return the URL as a JSON response via fact on /redirects
         ::
         :_  this
@@ -218,20 +205,21 @@
         |=  [pid=provider-id:oauth gra=grant:oauth renewal=?]
         ^-  (quip card _this)
         =/  result  (store-grant now.bowl pid gra renewal)
+        =?  pending  &(!renewal ?=(^ -.result))  (without-logins pid)
         [-.result this(grants +.result, refreshing (~(del by refreshing) pid))]
       ::
       ++  revoke-grant
         ^-  (quip card _this)
         ?>  ?=(%revoke -.act)
+        =.  pending  (without-logins id.act)
+        =.  refreshing  (~(del by refreshing) id.act)
         =/  gra=(unit grant:oauth)  (~(get by grants) id.act)
-        ?~  gra
-          ~|(%oauth-no-grant !!)
+        ?~  gra  `this
         =/  cfg=(unit provider-config:oauth)  (~(get by providers) id.act)
         ?~  cfg
           ~|(%oauth-provider-not-found !!)
         ::  Revoke locally now. A late HTTP response must not disconnect
         ::  a replacement authorized while revocation was in flight.
-        =.  refreshing  (~(del by refreshing) id.act)
         =.  grants  (~(del by grants) id.act)
         =/  removed=card
           [%give %fact [/grants]~ %oauth-update !>(`update:oauth`[%grant-removed id.act])]
@@ -526,6 +514,17 @@
         (some (as-octs:mimes:html '{"ok":true}'))
       ==
     ::
+    ::  Both local entry points replace any earlier login for this provider.
+    ++  begin-login
+      |=  [pid=provider-id:oauth cfg=provider-config:oauth]
+      ^-  [@t _pending]
+      =/  state-param=@t  (scot %uv `@uv`eny.bowl)
+      =/  verifier=@t  (make-verifier:oauth-client eny.bowl)
+      =/  challenge=@t  (make-challenge:oauth-client verifier)
+      =/  pend=pending-auth:oauth  [state-param verifier pid]
+      :-  (build-auth-url:oauth-client cfg [state-param challenge])
+      (~(put by (without-logins pid)) state-param pend)
+    ::
     ++  connect-api
       |=  [eyre-id=@ta pid=provider-id:oauth]
       ^-  (quip card _this)
@@ -538,12 +537,7 @@
           ~[['content-type' 'application/json']]
           (some (as-octs:mimes:html '{"error":"provider not found"}'))
         ==
-      =/  state-param=@t  (scot %uv `@uv`eny.bowl)
-      =/  verifier=@t  (make-verifier:oauth-client eny.bowl)
-      =/  challenge=@t  (make-challenge:oauth-client verifier)
-      =/  pend=pending-auth:oauth  [state-param verifier pid]
-      =.  pending  (~(put by pending) state-param pend)
-      =/  auth=@t  (build-auth-url:oauth-client u.cfg [state-param challenge])
+      =^  auth  pending  (begin-login pid u.cfg)
       =/  resp=@t  (en:json:html (frond:enjs:format 'url' s+auth))
       :_  this
       %:  give-http:http-utils
@@ -772,6 +766,8 @@
       ^-  (quip card _this)
       ?>  ?=([%iris %token-exchange @ ~] wire)
       =/  st=@t  i.t.t.wire
+      =/  pend  (~(get by pending) st)
+      ?~  pend  `this
       ?.  ?=([%iris %http-response *] sign)
         ~&  >>>  [%oauth %token-exchange-failed st %bad-sign]
         `this
@@ -795,10 +791,6 @@
         `this
       ::  parse token response
       ::
-      =/  pend=(unit pending-auth:oauth)  (~(get by pending) st)
-      ?~  pend
-        ~&  >>>  [%oauth %token-exchange-failed st %no-pending]
-        `this
       =/  gra=(unit grant:oauth)
         %^  parse-token-response:oauth-client
           u.jon
@@ -810,7 +802,7 @@
         `this
       =/  pid  provider-id.u.pend
       =/  result  (store-grant now.bowl pid u.gra |)
-      =.  pending  (~(del by pending) st)
+      =.  pending  (without-logins pid)
       [-.result this(grants +.result, refreshing (~(del by refreshing) pid))]
     ::
     ++  refresh-response
@@ -960,6 +952,16 @@
 ::  helper core
 ::
 |%
+::
+::  Older saves can contain several outstanding logins for one provider.
+::  Retire them together without touching a concurrent login elsewhere.
+++  without-logins
+  |=  pid=provider-id:oauth
+  ^-  _pending
+  %-  malt
+  %+  skip  ~(tap by pending)
+  |=  [key=@t login=pending-auth:oauth]
+  =(pid provider-id.login)
 ::
 ::  Shared by scheduled refresh and 401 recovery. A new wire per attempt
 ::  prevents late successes or failures from completing a later request.
