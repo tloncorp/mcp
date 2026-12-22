@@ -40,7 +40,7 @@ arvo:
 
 tlon:
   url: https://github.com/tloncorp/tlon-apps.git
-  rev: 9f0c94771e4773567a2f55a727ffa31b0f6e8e9f
+  rev: e3197a6f6a364e6c5adcfd3b310387961e1c50c5
   export: desk
   files:
     - lib/test-agent.hoon
