@@ -14,7 +14,9 @@
 %-  agent:dbug
 =|  state-2:oauth
 =*  state  -
-=/  refreshing  *(set provider-id:oauth)  ::  in-flight refresh locks (non-persisted)
+::  A fresh authorization cancels the old exchange, even at identical scopes.
+::  These single-use ids are not saved or exposed by the grant scries.
+=|  refreshing=(map provider-id:oauth [kind=?(%relay %local) key=@ta])
 ::  in-flight remote-connect flows: wire-id -> {eyre-id, return-to}
 =|  remote-pending=(map @t [eyre-id=@ta return-to=@t])
 ::  in-flight relay provider list fetches: wire-id -> eyre-id
@@ -62,7 +64,7 @@
             (sub u.expires-at.gra margin)
           (add now.bowl ~s5)
         `[%pass /timer/refresh/[pid] %arvo %b %wait refresh-time]
-      :_  this(state new-state)
+      :_  this(state new-state, refreshing ~)
       (weld eyre-cards timer-cards)
     ::
     ++  upgrade-provider-map
@@ -111,11 +113,6 @@
           =.  providers  (~(put by providers) id.act config.act)
           `this
         ::
-            %remove-provider
-          =.  providers  (~(del by providers) id.act)
-          =.  grants  (~(del by grants) id.act)
-          `this
-        ::
             %update-provider
           update-provider
         ::
@@ -126,7 +123,10 @@
             %connect
           connect-provider
         ::
-            %disconnect
+            ?(%remove-provider %disconnect)
+          =?  providers  ?=(%remove-provider -.act)  (~(del by providers) id.act)
+          =.  pending  (without-logins id.act)
+          =.  refreshing  (~(del by refreshing) id.act)
           =/  had=?  (~(has by grants) id.act)
           =.  grants  (~(del by grants) id.act)
           ?.  had  `this
@@ -135,7 +135,8 @@
           ==
         ::
             %force-refresh
-          force-refresh
+          =/  result  (start-refresh bowl id.act)
+          [-.result this(refreshing +.result)]
         ::
             %revoke
           revoke-grant
@@ -149,7 +150,12 @@
           `this
         ::
             %receive-grant
-          receive-grant
+          (deposit provider-id.act grant.act |)
+        ::
+            %receive-refresh
+          ?.  =(`[%relay refresh-id.act] (~(get by refreshing) provider-id.act))
+            `this
+          (deposit provider-id.act grant.act &)
         ::
         ::  print configuration to dojo without emitting cards.
         ::
@@ -188,96 +194,36 @@
         =/  cfg=(unit provider-config:oauth)  (~(get by providers) id.act)
         ?~  cfg
           ~|(%oauth-provider-not-found !!)
-        ::  generate PKCE verifier and state
-        ::
-        =/  state-param=@t  (scot %uv `@uv`eny.bowl)
-        =/  verifier=@t  (make-verifier:oauth-client eny.bowl)
-        =/  challenge=@t  (make-challenge:oauth-client verifier)
-        ::  store pending auth
-        ::
-        =/  pend=pending-auth:oauth
-          [state-param verifier id.act]
-        =.  pending  (~(put by pending) state-param pend)
-        ::  build auth URL
-        ::
-        =/  auth=@t
-          %+  build-auth-url:oauth-client  u.cfg
-          [state-param challenge]
+        =^  auth  pending  (begin-login id.act u.cfg)
         ::  return the URL as a JSON response via fact on /redirects
         ::
         :_  this
         :~  [%give %fact [/redirects]~ %json !>((frond:enjs:format 'url' s+auth))]
         ==
       ::
-      ++  force-refresh
+      ++  deposit
+        |=  [pid=provider-id:oauth gra=grant:oauth renewal=?]
         ^-  (quip card _this)
-        ?>  ?=(%force-refresh -.act)
-        ::  trigger immediate token refresh (called by %mcp-proxy on 401)
-        =/  gra=(unit grant:oauth)  (~(get by grants) id.act)
-        ?~  gra
-          ~&  >>  [%oauth %force-refresh-skip id.act %no-grant]
-          `this
-        ?~  refresh-token.u.gra
-          ~&  >>  [%oauth %force-refresh-skip id.act %no-refresh-token]
-          `this
-        ?:  (~(has in refreshing) id.act)
-          ~&  >>  [%oauth %force-refresh-skip id.act %already-refreshing]
-          `this
-        =/  cfg=(unit provider-config:oauth)  (~(get by providers) id.act)
-        ::  no local provider-config: managed grant from the relay,
-        ::  client credentials live there. Route refresh through the relay.
-        ::
-        ?~  cfg
-          ?~  relay-url
-            ~&  >>  [%oauth %force-refresh-skip id.act %no-config-no-relay]
-            `this
-          =.  refreshing  (~(put in refreshing) id.act)
-          ~&  >  [%oauth %force-refresh-relay id.act]
-          =/  body=@t  (build-relay-refresh-body id.act u.refresh-token.u.gra)
-          =/  url=@t  (rap 3 ~[u.relay-url '/v1/refresh'])
-          :_  this
-          :~  :*  %pass  /iris/relay-refresh/[id.act]
-                  %arvo  %i  %request
-                  :*  %'POST'
-                      url
-                      (relay-headers our.bowl now.bowl)
-                      `(as-octs:mimes:html body)
-                  ==
-                  *outbound-config:iris
-              ==
-          ==
-        =.  refreshing  (~(put in refreshing) id.act)
-        =/  body=@t
-          (build-refresh-body:oauth-client u.cfg u.gra)
-        ~&  >  [%oauth %force-refresh id.act]
-        :_  this
-        :~  :*  %pass  /iris/token-refresh/[id.act]
-                %arvo  %i  %request
-                :*  %'POST'
-                    token-url.u.cfg
-                    (token-headers:oauth-client u.cfg)
-                    `(as-octs:mimes:html body)
-                ==
-                *outbound-config:iris
-            ==
-        ==
+        =/  result  (store-grant now.bowl pid gra renewal)
+        =?  pending  &(!renewal ?=(^ -.result))  (without-logins pid)
+        [-.result this(grants +.result, refreshing (~(del by refreshing) pid))]
       ::
       ++  revoke-grant
         ^-  (quip card _this)
         ?>  ?=(%revoke -.act)
+        =.  pending  (without-logins id.act)
+        =.  refreshing  (~(del by refreshing) id.act)
         =/  gra=(unit grant:oauth)  (~(get by grants) id.act)
-        ?~  gra
-          ~|(%oauth-no-grant !!)
+        ?~  gra  `this
         =/  cfg=(unit provider-config:oauth)  (~(get by providers) id.act)
         ?~  cfg
           ~|(%oauth-provider-not-found !!)
-        ?~  revoke-url.u.cfg
-          ::  no revoke endpoint, just disconnect
-          ::
-          =.  grants  (~(del by grants) id.act)
-          :_  this
-          :~  [%give %fact [/grants]~ %oauth-update !>(`update:oauth`[%grant-removed id.act])]
-          ==
+        ::  Revoke locally now. A late HTTP response must not disconnect
+        ::  a replacement authorized while revocation was in flight.
+        =.  grants  (~(del by grants) id.act)
+        =/  removed=card
+          [%give %fact [/grants]~ %oauth-update !>(`update:oauth`[%grant-removed id.act])]
+        ?~  revoke-url.u.cfg  [[removed ~] this]
         ::  POST revoke request
         ::
         =/  body=@t
@@ -288,7 +234,8 @@
               client-id.u.cfg
           ==
         :_  this
-        :~  :*  %pass  /iris/revoke/[id.act]
+        :~  removed
+            :*  %pass  /iris/revoke/[id.act]
                 %arvo  %i  %request
                 :*  %'POST'
                     u.revoke-url.u.cfg
@@ -298,38 +245,6 @@
                 *outbound-config:iris
             ==
         ==
-      ::
-      ++  receive-grant
-        ^-  (quip card _this)
-        ?>  ?=(%receive-grant -.act)
-        ::  poked locally (pioneer → click thread → %oauth)
-        ?>  =(our src):bowl
-        ::  on refresh, providers commonly omit refresh_token from the
-        ::  response — preserve the existing one so we don't lose the
-        ::  ability to refresh again.
-        ::
-        =/  old=(unit grant:oauth)  (~(get by grants) provider-id.act)
-        =/  final=grant:oauth  grant.act
-        =?  final  &(?=(^ old) ?=(~ refresh-token.final))
-          final(refresh-token refresh-token.u.old)
-        =.  grants  (~(put by grants) provider-id.act final)
-        ::  schedule refresh timer if there's an expiry
-        =/  timer-cards=(list card)
-          ?~  expires-at.final  ~
-          ?~  refresh-token.final  ~
-          =/  refresh-time=@da
-            =/  margin=@dr  ~m5
-            ?:  (gth u.expires-at.final (add now.bowl margin))
-              (sub u.expires-at.final margin)
-            (add now.bowl ~s5)
-          ^-  (list card)
-          :~  [%pass /timer/refresh/[provider-id.act] %arvo %b %wait refresh-time]
-          ==
-        =/  notify=(list card)
-          ^-  (list card)
-          :~  [%give %fact [/grants]~ %oauth-update !>(`update:oauth`[%grant-added provider-id.act final])]
-          ==
-        [(weld timer-cards notify) this]
       ::
       ++  show-providers
         ^-  (quip card _this)
@@ -599,6 +514,17 @@
         (some (as-octs:mimes:html '{"ok":true}'))
       ==
     ::
+    ::  Both local entry points replace any earlier login for this provider.
+    ++  begin-login
+      |=  [pid=provider-id:oauth cfg=provider-config:oauth]
+      ^-  [@t _pending]
+      =/  state-param=@t  (scot %uv `@uv`eny.bowl)
+      =/  verifier=@t  (make-verifier:oauth-client eny.bowl)
+      =/  challenge=@t  (make-challenge:oauth-client verifier)
+      =/  pend=pending-auth:oauth  [state-param verifier pid]
+      :-  (build-auth-url:oauth-client cfg [state-param challenge])
+      (~(put by (without-logins pid)) state-param pend)
+    ::
     ++  connect-api
       |=  [eyre-id=@ta pid=provider-id:oauth]
       ^-  (quip card _this)
@@ -611,12 +537,7 @@
           ~[['content-type' 'application/json']]
           (some (as-octs:mimes:html '{"error":"provider not found"}'))
         ==
-      =/  state-param=@t  (scot %uv `@uv`eny.bowl)
-      =/  verifier=@t  (make-verifier:oauth-client eny.bowl)
-      =/  challenge=@t  (make-challenge:oauth-client verifier)
-      =/  pend=pending-auth:oauth  [state-param verifier pid]
-      =.  pending  (~(put by pending) state-param pend)
-      =/  auth=@t  (build-auth-url:oauth-client u.cfg [state-param challenge])
+      =^  auth  pending  (begin-login pid u.cfg)
       =/  resp=@t  (en:json:html (frond:enjs:format 'url' s+auth))
       :_  this
       %:  give-http:http-utils
@@ -716,24 +637,22 @@
       ::
       ::  token refresh response
       ::
-          [%iris %token-refresh @ ~]
+          [%iris %token-refresh @ @ ~]
         refresh-response
       ::
-      ::  revoke response
-      ::
           [%iris %revoke @ ~]
-        =/  pid=provider-id:oauth  i.t.t.wire
-        =.  grants  (~(del by grants) pid)
-        :_  this
-        :~  [%give %fact [/grants]~ %oauth-update !>(`update:oauth`[%grant-removed pid])]
-        ==
+        `this
       ::
-      ::  relay refresh response: clear the single-flight lock and log.
-      ::  the actual grant update arrives separately when the relay pokes
-      ::  pioneer, which click-pokes %receive-grant on this agent.
-      ::
-          [%iris %relay-refresh @ ~]
+          [%iris %relay-refresh @ @ ~]
         relay-refresh-response
+      ::
+          [%timer %refresh-timeout @ @ ~]
+        ?.  ?=([%behn %wake *] sign)  `this
+        =/  pid=provider-id:oauth  i.t.t.wire
+        =/  current  (~(get by refreshing) pid)
+        ?~  current  `this
+        ?.  =(key.u.current i.t.t.t.wire)  `this
+        [~ this(refreshing (~(del by refreshing) pid))]
       ::
       ::  refresh timer
       ::
@@ -847,6 +766,8 @@
       ^-  (quip card _this)
       ?>  ?=([%iris %token-exchange @ ~] wire)
       =/  st=@t  i.t.t.wire
+      =/  pend  (~(get by pending) st)
+      ?~  pend  `this
       ?.  ?=([%iris %http-response *] sign)
         ~&  >>>  [%oauth %token-exchange-failed st %bad-sign]
         `this
@@ -870,10 +791,6 @@
         `this
       ::  parse token response
       ::
-      =/  pend=(unit pending-auth:oauth)  (~(get by pending) st)
-      ?~  pend
-        ~&  >>>  [%oauth %token-exchange-failed st %no-pending]
-        `this
       =/  gra=(unit grant:oauth)
         %^  parse-token-response:oauth-client
           u.jon
@@ -883,30 +800,18 @@
         ~&  >>>  [%oauth %token-exchange-failed st %parse-failed]
         =.  pending  (~(del by pending) st)
         `this
-      ::  store grant, clear pending
-      ::
-      =.  grants  (~(put by grants) provider-id.u.pend u.gra)
-      =.  pending  (~(del by pending) st)
-      ::  notify subscribers + set refresh timer
-      ::
-      =/  cards=(list card)
-        :~  [%give %fact [/grants]~ %oauth-update !>(`update:oauth`[%grant-added provider-id.u.pend u.gra])]
-        ==
-      =?  cards  ?=(^ expires-at.u.gra)
-        =/  refresh-time=@da
-          =*  exp  u.expires-at.u.gra
-          =/  margin=@dr  ~m5
-          ?:  (gth exp (add now.bowl margin))
-            (sub exp margin)
-          (add now.bowl ~s30)
-        (snoc cards [%pass /timer/refresh/[provider-id.u.pend] %arvo %b %wait refresh-time])
-      [cards this]
+      =/  pid  provider-id.u.pend
+      =/  result  (store-grant now.bowl pid u.gra |)
+      =.  pending  (without-logins pid)
+      [-.result this(grants +.result, refreshing (~(del by refreshing) pid))]
     ::
     ++  refresh-response
       ^-  (quip card _this)
-      ?>  ?=([%iris %token-refresh @ ~] wire)
+      ?>  ?=([%iris %token-refresh @ @ ~] wire)
       =/  pid=provider-id:oauth  i.t.t.wire
-      =.  refreshing  (~(del in refreshing) pid)
+      ?.  =(`[%local i.t.t.t.wire] (~(get by refreshing) pid))  `this
+      ?:  ?=([%iris %http-response %progress *] sign)  `this
+      =.  refreshing  (~(del by refreshing) pid)
       ?.  ?=([%iris %http-response *] sign)
         ~&  >>>  [%oauth %refresh-failed pid %bad-sign]
         `this
@@ -924,7 +829,10 @@
         ~&  >>>
           [%oauth %refresh-failed pid %status status-code.response-header.resp ?:(is-invalid %invalid-grant %other)]
         ::  remove grant if invalid_grant (forces re-auth)
-        =?  grants  is-invalid  (~(del by grants) pid)
+        ?:  is-invalid
+          :_  this(grants (~(del by grants) pid))
+          :~  [%give %fact [/grants]~ %oauth-update !>(`update:oauth`[%grant-removed pid])]
+          ==
         :_  this
         :~  [%give %fact [/grants]~ %oauth-update !>(`update:oauth`[%token-expired pid])]
         ==
@@ -942,114 +850,38 @@
         :_  this
         :~  [%give %fact [/grants]~ %oauth-update !>(`update:oauth`[%token-expired pid])]
         ==
-      ::  preserve refresh token if new one not provided
-      ::
-      =/  old=(unit grant:oauth)  (~(get by grants) pid)
-      =/  final=grant:oauth
-        ?:  &(?=(^ old) ?=(~ refresh-token.u.gra))
-          u.gra(refresh-token refresh-token.u.old)
-        u.gra
-      ~&  >  [%oauth %grant-refreshed pid expires-at.final]
-      =.  grants  (~(put by grants) pid final)
-      =/  cards=(list card)
-        :~  [%give %fact [/grants]~ %oauth-update !>(`update:oauth`[%grant-refreshed pid final])]
-        ==
-      =?  cards  ?=(^ expires-at.final)
-        =/  refresh-time=@da
-          =*  exp  u.expires-at.final
-          =/  margin=@dr  ~m5
-          ?:  (gth exp (add now.bowl margin))
-            (sub exp margin)
-          (add now.bowl ~s30)
-        (snoc cards [%pass /timer/refresh/[pid] %arvo %b %wait refresh-time])
-      [cards this]
+      =/  result  (store-grant now.bowl pid u.gra &)
+      [-.result this(grants +.result)]
     ::
     ++  relay-refresh-response
       ^-  (quip card _this)
-      ?>  ?=([%iris %relay-refresh @ ~] wire)
+      ?>  ?=([%iris %relay-refresh @ @ ~] wire)
       =/  pid=provider-id:oauth  i.t.t.wire
-      =.  refreshing  (~(del in refreshing) pid)
-      ?.  ?=([%iris %http-response *] sign)
-        ~&  >>>  [%oauth %relay-refresh-failed pid %bad-sign]
+      ?.  =(`[%relay i.t.t.t.wire] (~(get by refreshing) pid))  `this
+      ?:  ?=([%iris %http-response %progress *] sign)  `this
+      ::  A 2xx acknowledges transport only. Pioneer can deliver before or
+      ::  after it. Only the matching %receive-refresh may renew a grant.
+      ?:  ?&  ?=([%iris %http-response %finished *] sign)
+              =(2 (div status-code.response-header.client-response.sign 100))
+          ==
         `this
-      =*  resp  client-response.sign
-      ?.  ?=(%finished -.resp)
-        ~&  >>>  [%oauth %relay-refresh-failed pid %not-finished]
-        `this
-      =*  status  status-code.response-header.resp
-      ?.  &((gte status 200) (lth status 300))
-        =/  err-body=@t
-          ?~  full-file.resp  ''
-          =/  b=@t  `@t`q.data.u.full-file.resp
-          ?:  (gth (met 3 b) 500)  (cat 3 (cut 3 [0 500] b) '...[truncated]')
-          b
-        ~&  >>>  [%oauth %relay-refresh-failed pid %status status err-body]
-        :_  this
-        :~  [%give %fact [/grants]~ %oauth-update !>(`update:oauth`[%token-expired pid])]
-        ==
-      ~&  >  [%oauth %relay-refresh-ok pid]
-      `this
+      ~&  >>>  [%oauth %relay-refresh-failed pid]
+      :_  this(refreshing (~(del by refreshing) pid))
+      :~  [%give %fact [/grants]~ %oauth-update !>(`update:oauth`[%token-expired pid])]
+      ==
     ::
     ++  refresh-timer
       ^-  (quip card _this)
       ?>  ?=([%timer %refresh @ ~] wire)
       =/  pid=provider-id:oauth  i.t.t.wire
       ?.  ?=([%behn %wake *] sign)  `this
-      ::  single-flight: skip if already refreshing
-      ?:  (~(has in refreshing) pid)  `this
       =/  gra=(unit grant:oauth)  (~(get by grants) pid)
       ?~  gra  `this
-      ::  stale-timer guard: schedule sites always %wait at
-      ::  expires-at - 5min, so a current timer fires within ~5min of
-      ::  the grant's expiry. If expires-at is far in the future, this
-      ::  timer was orphaned by a more recent refresh that pushed the
-      ::  expiry out — skip it rather than refresh redundantly.
-      ::
-      ?:  ?&  ?=(^ expires-at.u.gra)
-              (gth u.expires-at.u.gra (add now.bowl ~m10))
-          ==
-        ~&  >>  [%oauth %skip-stale-refresh-timer pid]
-        `this
-      ?~  refresh-token.u.gra
-        :_  this
-        :~  [%give %fact [/grants]~ %oauth-update !>(`update:oauth`[%token-expired pid])]
-        ==
-      =/  cfg=(unit provider-config:oauth)  (~(get by providers) pid)
-      ::  managed grant (no local config): route through relay if available
-      ::
-      ?~  cfg
-        ?~  relay-url
-          :_  this
-          :~  [%give %fact [/grants]~ %oauth-update !>(`update:oauth`[%token-expired pid])]
-          ==
-        =.  refreshing  (~(put in refreshing) pid)
-        =/  body=@t  (build-relay-refresh-body pid u.refresh-token.u.gra)
-        =/  url=@t  (rap 3 ~[u.relay-url '/v1/refresh'])
-        :_  this
-        :~  :*  %pass  /iris/relay-refresh/[pid]
-                %arvo  %i  %request
-                :*  %'POST'
-                    url
-                    (relay-headers our.bowl now.bowl)
-                    `(as-octs:mimes:html body)
-                ==
-                *outbound-config:iris
-            ==
-        ==
-      =.  refreshing  (~(put in refreshing) pid)
-      =/  body=@t
-        (build-refresh-body:oauth-client u.cfg u.gra)
-      :_  this
-      :~  :*  %pass  /iris/token-refresh/[pid]
-              %arvo  %i  %request
-              :*  %'POST'
-                  token-url.u.cfg
-                  (token-headers:oauth-client u.cfg)
-                  `(as-octs:mimes:html body)
-              ==
-              *outbound-config:iris
-          ==
-      ==
+      ::  A timer from an older grant must not refresh its replacement.
+      ?~  expires-at.u.gra  `this
+      ?:  (gth u.expires-at.u.gra (add now.bowl ~m5))  `this
+      =/  result  (start-refresh bowl pid)
+      [-.result this(refreshing +.result)]
     --
   ::
   ++  on-leave  on-leave:def
@@ -1121,18 +953,94 @@
 ::
 |%
 ::
-::  PKCE helpers
+::  Older saves can contain several outstanding logins for one provider.
+::  Retire them together without touching a concurrent login elsewhere.
+++  without-logins
+  |=  pid=provider-id:oauth
+  ^-  _pending
+  %-  malt
+  %+  skip  ~(tap by pending)
+  |=  [key=@t login=pending-auth:oauth]
+  =(pid provider-id.login)
 ::
-::  body for POST <relay>/v1/refresh: provider id + current refresh token
+::  Shared by scheduled refresh and 401 recovery. A new wire per attempt
+::  prevents late successes or failures from completing a later request.
+::
+++  start-refresh
+  |=  [env=bowl:gall pid=provider-id:oauth]
+  ^-  (quip card _refreshing)
+  ?:  (~(has by refreshing) pid)  `refreshing
+  =/  gra  (~(get by grants) pid)
+  ?~  gra  `refreshing
+  =/  cfg  (~(get by providers) pid)
+  ?:  |(?=(~ refresh-token.u.gra) &(?=(~ cfg) ?=(~ relay-url)))
+    :_  refreshing
+    :~  [%give %fact [/grants]~ %oauth-update !>(`update:oauth`[%token-expired pid])]
+    ==
+  =/  key=@ta  (scot %uv (sham [pid now.env eny.env]))
+  =/  timeout=card
+    [%pass /timer/refresh-timeout/[pid]/[key] %arvo %b %wait (add now.env ~m2)]
+  ?~  cfg
+    =/  body=@t  (build-relay-refresh-body pid u.refresh-token.u.gra key)
+    =/  url=@t  (rap 3 ~[(need relay-url) '/v1/refresh'])
+    :_  (~(put by refreshing) pid [%relay key])
+    :~  timeout
+        :*  %pass  /iris/relay-refresh/[pid]/[key]
+            %arvo  %i  %request
+            :*  %'POST'
+                url
+                (relay-headers our.env now.env)
+                `(as-octs:mimes:html body)
+            ==
+            *outbound-config:iris
+        ==
+    ==
+  =/  body=@t  (build-refresh-body:oauth-client u.cfg u.gra)
+  :_  (~(put by refreshing) pid [%local key])
+  :~  timeout
+      :*  %pass  /iris/token-refresh/[pid]/[key]
+          %arvo  %i  %request
+          :*  %'POST'
+              token-url.u.cfg
+              (token-headers:oauth-client u.cfg)
+              `(as-octs:mimes:html body)
+          ==
+          *outbound-config:iris
+      ==
+  ==
+::
+::  A login never inherits credentials. A matched refresh can omit
+::  refresh_token or scope. Changed scopes invalidate previous authorizations.
+::
+++  store-grant
+  |=  [now=@da pid=provider-id:oauth gra=grant:oauth renewal=?]
+  ^-  (quip card _grants)
+  ?.  &(=(pid provider-id.gra) !=('' access-token.gra))  `grants
+  =/  old  (~(get by grants) pid)
+  ?:  &(renewal ?=(~ old))  `grants
+  =?  gra  renewal  (renew:oauth-client (need old) gra)
+  =/  event=update:oauth
+    ?:  &(renewal ?=(^ old) =(scopes.gra scopes.u.old))
+      [%grant-refreshed pid gra]
+    [%grant-added pid gra]
+  =/  notify=card  [%give %fact [/grants]~ %oauth-update !>(event)]
+  :_  (~(put by grants) pid gra)
+  ?:  |(?=(~ expires-at.gra) ?=(~ refresh-token.gra))  ~[notify]
+  =/  due=@da
+    ?:  (gth u.expires-at.gra (add now ~m5))
+      (sub u.expires-at.gra ~m5)
+    (add now ~s30)
+  ~[notify [%pass /timer/refresh/[pid] %arvo %b %wait due]]
 ::
 ++  build-relay-refresh-body
-  |=  [pid=provider-id:oauth refresh-token=@t]
+  |=  [pid=provider-id:oauth refresh-token=@t key=@ta]
   ^-  @t
   %-  en:json:html
   :-  %o
   %-  malt
   :~  ['provider' s+(scot %tas pid)]
       ['refresh_token' s+refresh-token]
+      ['refresh_id' s+key]
   ==
 ::
 ::  HTTP headers for relay-mediated calls: bearer is the ship's +code

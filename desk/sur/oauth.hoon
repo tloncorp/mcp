@@ -114,6 +114,7 @@
       [%remote-connect id=provider-id return-to=@t]
       [%set-relay-url url=(unit @t)]
       [%receive-grant =provider-id =grant]
+      [%receive-refresh =provider-id refresh-id=@ta =grant]
       [%show-providers ~]
       [%show-grants ~]
       [%show-relay ~]

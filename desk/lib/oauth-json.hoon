@@ -131,7 +131,7 @@
         `p.u.url-val
       [%set-relay-url url]
     ::
-        %'receive-grant'
+        ?(%'receive-grant' %'receive-refresh')
       receive-grant
     ==
   ::
@@ -146,6 +146,7 @@
     =/  access-val=json  (~(got by p.grant-obj) 'accessToken')
     ?>  ?=(%s -.access-val)
     =/  access=@t  p.access-val
+    ?>  !=('' access)
     ::  optional refresh token
     =/  refresh=(unit @t)
       =/  rv=(unit json)  (~(get by p.grant-obj) 'refreshToken')
@@ -175,6 +176,10 @@
       ?.  ?=(%s -.u.sv)  ''
       p.u.sv
     =/  g=grant:oauth  [access refresh ttype expires-at scopes pid]
-    [%receive-grant pid g]
+    ?:  =('receive-grant' typ)  [%receive-grant pid g]
+    =/  key=json  (~(got by p.jon) 'refreshId')
+    ?>  ?=(%s -.key)
+    ?>  &(!=('' p.key) (lte (met 3 p.key) 64))
+    [%receive-refresh pid `@ta`p.key g]
   --
 --
